@@ -1,0 +1,236 @@
+#define BLYNK_TEMPLATE_ID "*******"
+#define BLYNK_TEMPLATE_NAME "Integrated HA and PP"
+#define BLYNK_AUTH_TOKEN "************"
+
+#include <Wire.h>
+#include <LiquidCrystal_I2C.h>
+#include <DHT.h>
+#include <WiFi.h>
+#include <BlynkSimpleEsp32.h>
+#include <esp_now.h>  // Include ESP-NOW library
+
+// -------------------- Pin Definitions --------------------
+#define SOIL_SENSOR_PIN   34   // Analog pin for soil moisture sensor
+#define DHT_PIN           25   // Digital pin for DHT11
+#define LDR_PIN           35   // Analog pin for LDR (with voltage divider)
+#define SPST_SWITCH_PIN   4    // Digital pin for mode switch (using internal pull-up)
+#define RELAY_PIN         26   // Digital pin controlling the relay (for motor)
+#define BUZZER_PIN        32   // Digital pin for buzzer output
+#define LED4_PIN          33   // Digital pin for LED4 (indicates low moisture)
+#define LED5_PIN          14   // Digital pin for LED5 (indicates low ambient light)
+
+// -------------------- ESP‑NOW Slave LED --------------------
+const int ledPin = 2;  // LED controlled via ESP-NOW commands
+
+// -------------------- Sensor & Threshold Settings --------------------
+#define DHT_TYPE          DHT11
+int moistureThreshold = 3000;  // Moisture level threshold (adjust as needed)
+int ldrThreshold      = 1000;   // LDR reading threshold for ambient light (adjust as needed)
+
+// -------------------- Global Variables for Manual Mode --------------------
+bool manualMotorState = false; // Motor control from Blynk switch (V3)
+bool manualLED5State = false;  // LED5 control from Blynk switch (V4)
+
+// -------------------- Objects --------------------
+DHT dht(DHT_PIN, DHT_TYPE);
+LiquidCrystal_I2C lcd(0x27, 16, 2);
+
+// -------------------- WiFi Credentials --------------------
+char ssid[] = "********";
+char pass[] = "*********";
+
+BlynkTimer timer;
+
+// Forward declaration for sendSensorData()
+void sendSensorData();
+
+// -------------------------------------------------------
+// Blynk Write Handlers for Manual Control Switches
+// V3: Motor control switch; V4: LED5 control switch
+// -------------------------------------------------------
+BLYNK_WRITE(V9) {
+  manualMotorState = param.asInt();
+}
+
+BLYNK_WRITE(V10) {
+  manualLED5State = param.asInt();
+}
+
+// -------------------------------------------------------
+// ESP‑NOW Structures and Callback Function
+// -------------------------------------------------------
+typedef struct {
+  char command;
+} Message;
+
+void OnDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  Message msg;
+  memcpy(&msg, data, sizeof(msg));
+
+  if (msg.command == '1') {
+    digitalWrite(ledPin, HIGH);
+    Serial.println("Command recieved from Master");
+  } 
+  else if (msg.command == '0') {
+    digitalWrite(ledPin, LOW);
+    Serial.println("Command stopped recieving");
+  }
+}
+
+// -------------------------------------------------------
+// setup() - Initialize modules and connections
+// -------------------------------------------------------
+void setup() {
+  Serial.begin(115200);
+  
+  // Initialize sensors
+  dht.begin();
+  
+  // Initialize LCD
+  lcd.begin();
+  lcd.backlight();
+  
+  // Set pin modes for sensors and actuators
+  pinMode(SOIL_SENSOR_PIN, INPUT);
+  pinMode(LDR_PIN, INPUT);
+  pinMode(SPST_SWITCH_PIN, INPUT_PULLUP); // SPST switch uses internal pull-up
+  pinMode(RELAY_PIN, OUTPUT);
+  pinMode(BUZZER_PIN, OUTPUT);
+  pinMode(LED4_PIN, OUTPUT);
+  pinMode(LED5_PIN, OUTPUT);
+  pinMode(ledPin, OUTPUT);  // For ESP‑NOW controlled LED
+  
+  // Ensure outputs start LOW
+  digitalWrite(RELAY_PIN, LOW);
+  digitalWrite(BUZZER_PIN, LOW);
+  digitalWrite(LED4_PIN, LOW);
+  digitalWrite(LED5_PIN, LOW);
+  digitalWrite(ledPin, LOW);
+  
+  // Connect to WiFi
+  WiFi.begin(ssid, pass);
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.println("Connecting to WiFi...");
+  }
+  Serial.println("Connected to WiFi");
+  
+  // Connect to Blynk using your auth token
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+  
+  // Set up timer to send sensor data to Blynk every second
+  timer.setInterval(1000L, sendSensorData);
+  
+  // -------------------- Initialize ESP‑NOW --------------------
+  WiFi.mode(WIFI_STA);  // Ensure WiFi is in station mode
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP‑NOW init failed");
+  } else {
+    Serial.println("ESP‑NOW init successful");
+  }
+  esp_now_register_recv_cb(OnDataRecv);
+}
+
+// -------------------------------------------------------
+// loop() - Main loop: read sensors, update LCD, control actuators, etc.
+// -------------------------------------------------------
+void loop() {
+  Blynk.run();
+  timer.run();
+  
+  // Determine operating mode from SPST switch.
+  // With INPUT_PULLUP: LOW = Manual Mode, HIGH = Automatic Mode.
+  bool manualMode = (digitalRead(SPST_SWITCH_PIN) == LOW);
+  
+  // Read soil moisture sensor (analog value)
+  int soilRaw = analogRead(SOIL_SENSOR_PIN);
+  // Map sensor reading (0–4095) to a percentage (adjust mapping as needed)
+  int moisturePercent = map(soilRaw, 4095, 1200, 0, 100);
+  
+  // Read DHT11 for temperature and humidity
+  float temperature = dht.readTemperature();
+  float humidity    = dht.readHumidity();
+  
+  // Read LDR for ambient light
+  int ldrValue = analogRead(LDR_PIN);
+  
+  // ----- Control actuators based on operating mode -----
+  if (!manualMode) { // Automatic Mode
+    // Automatic Motor Control based on soil moisture sensor
+    if (soilRaw > moistureThreshold) {
+      digitalWrite(RELAY_PIN, HIGH);    // Turn motor on via relay
+      digitalWrite(LED4_PIN, HIGH);       // Indicate low moisture
+      digitalWrite(BUZZER_PIN, HIGH);     // Activate buzzer briefly
+      delay(200);                         // Short beep duration
+      digitalWrite(BUZZER_PIN, LOW);
+    } else {
+      digitalWrite(RELAY_PIN, LOW);       // Turn motor off
+      digitalWrite(LED4_PIN, LOW);
+    }
+    // Automatic LED5 Control based on ambient light (LDR)
+    digitalWrite(LED5_PIN, (ldrValue > ldrThreshold) ? HIGH : LOW);
+  } 
+  else { // Manual Mode
+    // In Manual Mode, motor and LED5 are controlled via Blynk
+    digitalWrite(RELAY_PIN, manualMotorState ? HIGH : LOW);
+    digitalWrite(LED5_PIN, manualLED5State ? LOW : HIGH);
+    
+    // Buzzer remains off in manual mode.
+    digitalWrite(BUZZER_PIN, LOW);
+    
+    // LED4 remains auto‐controlled based on soil moisture.
+    digitalWrite(LED4_PIN, (soilRaw > moistureThreshold) ? HIGH : LOW);
+  }
+  
+  // ---------------- LCD Display Update ----------------
+  lcd.clear();
+  lcd.setCursor(0, 0);
+  lcd.print("Mode:");
+  lcd.print(manualMode ? "Man" : "Auto");
+  lcd.print(" M3:");
+  lcd.print(digitalRead(RELAY_PIN) ? "ON" : "OFF");
+  
+  lcd.setCursor(0, 1);
+  lcd.print("Mo:");
+  lcd.print(moisturePercent);
+  lcd.print("% T:");
+  lcd.print(temperature, 1);
+  lcd.print("C");
+  
+  // ---------------- Serial Monitor Output ----------------
+  Serial.print("Mode: ");
+  Serial.println(manualMode ? "Manual" : "Automatic");
+  Serial.print("Motor Status: ");
+  Serial.println(digitalRead(RELAY_PIN) ? "ON" : "OFF");
+  Serial.print("Soil Moisture: ");
+  Serial.print(moisturePercent);
+  Serial.print("% (Raw: ");
+  Serial.print(soilRaw);
+  Serial.println(")");
+  Serial.print("Temperature: ");
+  Serial.print(temperature);
+  Serial.print("°C, Humidity: ");
+  Serial.print(humidity);
+  Serial.println("%");
+  Serial.print("LDR Value: ");
+  Serial.println(ldrValue);
+  Serial.println("------------------------------");
+
+  delay(1000); // Wait 1 second before next loop iteration
+}
+
+// -------------------------------------------------------
+// sendSensorData() - Sends sensor values to Blynk virtual pins
+// (V0: Moisture, V1: Temperature, V2: Humidity)
+// -------------------------------------------------------
+void sendSensorData() {
+  int soilRaw = analogRead(SOIL_SENSOR_PIN);
+  int moisturePercent = map(soilRaw, 4095, 1200, 0, 100);
+  
+  float temperature = dht.readTemperature();
+  float humidity    = dht.readHumidity();
+  
+  Blynk.virtualWrite(V6, moisturePercent);  
+  Blynk.virtualWrite(V7, temperature);        
+  Blynk.virtualWrite(V8, humidity);           
+}

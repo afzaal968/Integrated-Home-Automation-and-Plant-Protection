@@ -1,0 +1,562 @@
+/************************************************************
+ * IoT Home Automation & Monitoring System with ESP‐NOW
+ * Master Device Code (ESP32)
+ *
+ * Components:
+ *   - Mode switch (SPST) on GPIO32
+ *   - Motor1 (Water pump) on GPIO23
+ *   - Motor2 (Fire/fan) on GPIO17
+ *   - Buzzer on GPIO14
+ *   - LED1 on GPIO4, LED2 on GPIO5, LED3 on GPIO19
+ *   - Ultrasonic Sensor: TRIG on GPIO25, ECHO on GPIO26
+ *   - Water Sensor on GPIO34 (analog)
+ *   - Water Flow Sensor on GPIO27 (interrupt)
+ *   - Smoke Sensor on GPIO35 (analog)
+ *   - PIR sensor on GPIO13, Sound sensor on GPIO12, Reed sensor on GPIO18
+ *   - OLED Display (I²C): SDA on GPIO21, SCL on GPIO22
+ *
+ * Blynk Remote Monitoring & Control:
+ *   - Virtual pins:
+ *       V0: Water level (cm)
+ *       V1: Water transferred (mL)
+ *       V2: Fire status (true/false)
+ *       V3: Intruder status (true/false)
+ *       V4: Manual control for Motor1 (when in manual mode)
+ *       V5: Manual control for Motor2 (when in manual mode)
+ *       V6: Enable/disable PIR sensor
+ *       V7: Enable/disable Sound sensor
+ *       V8: Enable/disable Reed sensor
+ *
+ * ESP‐NOW:
+ *   - When the external button (on GPIO33) is pressed, a message is
+ *     sent to the slave ESP32.
+ *   - The slave (code to be provided later) should light up an LED
+ *     and print the received command.
+ ************************************************************/
+
+// -------------------------
+// Blynk Template & Auth Definitions
+// -------------------------
+#define BLYNK_TEMPLATE_ID "*******"
+#define BLYNK_TEMPLATE_NAME "Integrated HA and PP"
+#define BLYNK_AUTH_TOKEN "********************"
+
+// -------------------------
+// Include Libraries
+// -------------------------
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+#include <BlynkSimpleEsp32.h>
+#include <WiFi.h>
+#include <esp_now.h>
+
+// -------------------------
+// OLED Display Settings
+// -------------------------
+#define SCREEN_WIDTH 128 // OLED display width, in pixels
+#define SCREEN_HEIGHT 64 // OLED display height, in pixels
+Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+// -------------------------
+// Blynk & WiFi Credentials
+// -------------------------
+char ssid[] = "***********";            // Your WiFi SSID
+char pass[] = "********";              // Your WiFi Password
+
+// -------------------------
+// IoT Pin Definitions
+// -------------------------
+#define MODE_SWITCH    32
+#define MOTOR1         23
+#define MOTOR2         17
+#define BUZZER         14
+#define LED1            4
+#define LED2            5
+#define LED3           19
+#define TRIG           25
+#define ECHO           26
+#define WATER_SENSOR   34
+#define FLOW_SENSOR    27
+#define SMOKE_SENSOR   35
+#define PIR_SENSOR     13
+#define SOUND_SENSOR   12
+#define REED_SENSOR    18
+#define OLED_SDA       21
+#define OLED_SCL       22
+
+// -------------------------
+// ESP‐NOW Button Definition
+// -------------------------
+// Use a pin not already in use (GPIO33 is chosen here)
+#define ESPNOW_BUTTON_PIN 33
+
+// -------------------------
+// Threshold & Calibration Values
+// -------------------------
+const int waterSensorThreshold = 2000;       // Main tank water sensor threshold
+const float waterDistanceThreshold = 10.0;     // Home tank water level threshold (in cm)
+const int smokeThreshold = 1200;                // Smoke sensor threshold for fire detection
+
+// -------------------------
+// Global Variables (IoT)
+// -------------------------
+volatile unsigned long flowPulseCount = 0;   // Count pulses from water flow sensor
+unsigned long waterFlow = 0;                   // Water flow in mL (assumed: 1 pulse = 1 mL)
+
+unsigned long lastSerialPrint = 0;
+const unsigned long serialPrintInterval = 3000; // 3-second interval for Serial monitor output
+
+// Sensor readings
+long waterDistance = 0;   // Water level measured by the ultrasonic sensor (in cm)
+int waterSensorValue = 0; // Analog reading from the main tank water sensor
+int smokeSensorValue = 0; // Analog reading from the smoke sensor
+int pirStatus = 0;
+int soundStatus = 0;
+int reedStatus = 0;
+
+// Actuator states (for display & logging)
+bool motor1Status = false;
+bool motor2Status = false;
+bool led1Status = false;
+bool led2Status = false;
+bool led3Status = false;
+bool buzzerStatus = false;
+
+// Manual override variables (for manual mode via Blynk)
+bool manualMotor1 = false;
+bool manualMotor2 = false;
+
+// Sensor enable flags (for intruder sensors)
+bool enablePIR = true;
+bool enableSound = true;
+bool enableReed = true;
+
+// Global booleans for Blynk reporting (V2 and V3)
+bool fireDetected = false;
+bool intruderDetected = false;
+
+// -------------------------
+// Global Variables (ESP‐NOW)
+// -------------------------
+uint8_t slaveMac[] = {0x00, 0x4b, 0x12, 0x2d, 0xf7, 0x0c}; // Update with your slave's MAC address
+int lastEspNowButtonState = HIGH;  // To track button state for ESP‐NOW
+
+// Structure for sending ESP‐NOW data
+typedef struct {
+  char command; // '1' = ON, '0' = OFF
+} Message;
+
+// -------------------------
+// Function Prototypes
+// -------------------------
+long readUltrasonicDistance();
+void updateOLED();
+void updateSerialMonitor();
+void checkSensorsAndActuate();
+void updateBlynk();
+void updateEspNowButton();
+
+// -------------------------
+// Interrupt Service Routine for Flow Sensor
+// -------------------------
+void IRAM_ATTR flowPulseCounter() {
+  flowPulseCount++;
+}
+
+// -------------------------
+// Blynk Virtual Pin Handlers
+// -------------------------
+// V4 controls Motor1 (manual override in manual mode)
+BLYNK_WRITE(V4) {
+  manualMotor1 = param.asInt(); // 1 = ON, 0 = OFF
+}
+
+// V5 controls Motor2 (manual override in manual mode)
+BLYNK_WRITE(V5) {
+  manualMotor2 = param.asInt(); // 1 = ON, 0 = OFF
+}
+
+// -------------------------
+// ESP‐NOW Send Callback
+// -------------------------
+void OnDataSent(const uint8_t *mac_addr, esp_now_send_status_t status) {
+  Serial.print("ESP‐NOW Send Status: ");
+  Serial.println(status == ESP_NOW_SEND_SUCCESS ? "Success" : "Fail");
+}
+
+// -------------------------
+// Setup Function
+// -------------------------
+void setup() {
+  // Start Serial Monitor
+  Serial.begin(115200);
+
+  // Set WiFi mode to STA (required for both Blynk and ESP‐NOW)
+  WiFi.mode(WIFI_STA);
+
+  // Initialize Blynk (this will connect to your WiFi network)
+  Blynk.begin(BLYNK_AUTH_TOKEN, ssid, pass);
+
+  // Initialize OLED Display
+  Wire.begin(OLED_SDA, OLED_SCL);
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {  // Check your OLED I2C address (usually 0x3C)
+    Serial.println("SSD1306 allocation failed");
+    for (;;) ; // Don't proceed, loop forever.
+  }
+  display.clearDisplay();
+  display.display();
+
+  // -------------------------
+  // Configure Pin Modes (IoT)
+  // -------------------------
+  pinMode(MODE_SWITCH, INPUT_PULLUP);  // Mode selection (HIGH = Automatic, LOW = Manual)
+
+  // Actuators as outputs
+  pinMode(MOTOR1, OUTPUT);
+  pinMode(MOTOR2, OUTPUT);
+  pinMode(BUZZER, OUTPUT);
+  pinMode(LED1, OUTPUT);
+  pinMode(LED2, OUTPUT);
+  pinMode(LED3, OUTPUT);
+
+  // Ultrasonic sensor pins
+  pinMode(TRIG, OUTPUT);
+  pinMode(ECHO, INPUT);
+
+  // Sensors
+  pinMode(WATER_SENSOR, INPUT);         // Analog input for water sensor
+  pinMode(FLOW_SENSOR, INPUT_PULLUP);     // Flow sensor (digital) with pull-up
+  pinMode(SMOKE_SENSOR, INPUT);           // Analog input for smoke sensor
+  pinMode(PIR_SENSOR, INPUT);             // Digital input for PIR sensor
+  pinMode(SOUND_SENSOR, INPUT);           // Digital input for sound sensor
+  pinMode(REED_SENSOR, INPUT_PULLUP);     // Reed switch with internal pull-up
+
+  // Attach interrupt to the water flow sensor (using RISING edge)
+  attachInterrupt(digitalPinToInterrupt(FLOW_SENSOR), flowPulseCounter, RISING);
+
+  // -------------------------
+  // Configure ESP‐NOW Button
+  // -------------------------
+  pinMode(ESPNOW_BUTTON_PIN, INPUT_PULLUP);
+
+  // -------------------------
+  // Initialize ESP‐NOW
+  // -------------------------
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP‐NOW init failed");
+  } else {
+    Serial.println("ESP‐NOW init successful");
+  }
+  esp_now_register_send_cb(OnDataSent);
+
+  esp_now_peer_info_t peerInfo;
+  memcpy(peerInfo.peer_addr, slaveMac, 6);
+  peerInfo.channel = 0;
+  peerInfo.encrypt = false;
+  if (esp_now_add_peer(&peerInfo) != ESP_OK) {
+    Serial.println("Failed to add ESP‐NOW peer");
+  } else {
+    Serial.println("ESP‐NOW peer added successfully");
+  }
+}
+
+// -------------------------
+// Main Loop
+// -------------------------
+void loop() {
+  Blynk.run();                  // Process Blynk events
+  checkSensorsAndActuate();     // Read sensors and control actuators
+  updateOLED();                 // Refresh OLED display
+  updateSerialMonitor();        // Print status to Serial monitor periodically
+  updateBlynk();                // Push data to Blynk and log events
+  updateEspNowButton();         // Check button & send ESP‐NOW command if needed
+}
+
+// -------------------------
+// Ultrasonic Sensor Function
+// -------------------------
+long readUltrasonicDistance() {
+  digitalWrite(TRIG, LOW);
+  delayMicroseconds(2);
+  digitalWrite(TRIG, HIGH);
+  delayMicroseconds(10);
+  digitalWrite(TRIG, LOW);
+  
+  long duration = pulseIn(ECHO, HIGH, 30000); // Timeout at 30ms
+  long distance = duration * 0.0343 / 2;
+  return distance;
+}
+
+// -------------------------
+// Sensor Check & Actuation Logic
+// -------------------------
+void checkSensorsAndActuate() {
+  // Determine operating mode based on MODE_SWITCH (HIGH = Automatic, LOW = Manual)
+  bool autoMode = (digitalRead(MODE_SWITCH) == HIGH);
+  
+  // Read sensors
+  waterDistance    = readUltrasonicDistance();
+  waterSensorValue = analogRead(WATER_SENSOR);
+  smokeSensorValue = analogRead(SMOKE_SENSOR);
+  pirStatus        = digitalRead(PIR_SENSOR);
+  soundStatus      = digitalRead(SOUND_SENSOR);
+  reedStatus       = digitalRead(REED_SENSOR); // With pull-up: LOW indicates triggered
+  
+  // Update water flow (assume 1 pulse = 1 mL)
+  waterFlow = flowPulseCount/10;
+  
+  // Flags for alarms/actuation
+  bool triggerWaterPump = false;
+  bool triggerFireAlarm = false;
+  bool triggerIntruder  = false;
+  
+  if (autoMode) {
+    // ---------- Automatic Mode ----------
+    if (waterDistance > waterDistanceThreshold && waterSensorValue > waterSensorThreshold) {
+      triggerWaterPump = true;
+    } else {
+      triggerWaterPump = false;
+    }
+    
+    if (smokeSensorValue > smokeThreshold) {
+      triggerFireAlarm = true;
+    } else {
+      triggerFireAlarm = false;
+    }
+    
+    if ((enablePIR && (pirStatus == HIGH)) ||
+        (enableSound && (soundStatus == HIGH)) ||
+        (enableReed && (reedStatus == LOW))) {
+      triggerIntruder = true;
+    } else {
+      triggerIntruder = false;
+    }
+    
+    fireDetected = triggerFireAlarm;
+    intruderDetected = triggerIntruder;
+    
+    // Actuation in Automatic Mode
+    if (triggerWaterPump) {
+      digitalWrite(MOTOR1, HIGH);
+      digitalWrite(LED1, HIGH);
+      if (!triggerFireAlarm && !triggerIntruder) {
+        tone(BUZZER, 1000, 200);  // Short beep
+      }
+      motor1Status = true;
+      led1Status = true;
+    } 
+    else {
+      digitalWrite(MOTOR1, LOW);
+      digitalWrite(LED1, LOW);
+      motor1Status = false;
+      led1Status = false;
+    }
+    
+    if (triggerFireAlarm) {
+      digitalWrite(MOTOR2, HIGH);
+      digitalWrite(LED2, HIGH);
+      tone(BUZZER, 2000);       // Continuous tone
+      motor2Status = true;
+      led2Status = true;
+      buzzerStatus = true;
+    } 
+    else {
+      digitalWrite(MOTOR2, LOW);
+      digitalWrite(LED2, LOW);
+      motor2Status = false;
+      led2Status = false;
+      if (!triggerIntruder) {
+        noTone(BUZZER);
+        buzzerStatus = false;
+      }
+    }
+    
+    if (triggerIntruder) {
+      digitalWrite(LED3, HIGH);
+      tone(BUZZER, 2500);       // Different tone for intruder
+      led3Status = true;
+      buzzerStatus = true;
+    } 
+    else {
+      digitalWrite(LED3, LOW);
+      led3Status = false;
+      if (!triggerFireAlarm) {
+        noTone(BUZZER);
+        buzzerStatus = false;
+      }
+    }
+  }
+  else {
+    // ---------- Manual Mode ----------
+    bool waterLow = (waterDistance > waterDistanceThreshold && waterSensorValue > waterSensorThreshold);
+    digitalWrite(LED1, waterLow ? HIGH : LOW);
+    led1Status = waterLow;
+    
+    bool fireCondition = (smokeSensorValue > smokeThreshold);
+    digitalWrite(LED2, fireCondition ? HIGH : LOW);
+    led2Status = fireCondition;
+    
+    bool intruderCondition = ((enablePIR && (pirStatus == HIGH)) ||
+                              (enableSound && (soundStatus == HIGH)) ||
+                              (enableReed && (reedStatus == LOW)));
+    digitalWrite(LED3, intruderCondition ? HIGH : LOW);
+    led3Status = intruderCondition;
+    
+    // Motor control via Blynk manual commands
+    digitalWrite(MOTOR1, manualMotor1 ? HIGH : LOW);
+    motor1Status = manualMotor1;
+    
+    digitalWrite(MOTOR2, manualMotor2 ? HIGH : LOW);
+    motor2Status = manualMotor2;
+    
+    noTone(BUZZER);
+    buzzerStatus = false;
+    
+    fireDetected = fireCondition;
+    intruderDetected = intruderCondition;
+  }
+}
+
+// -------------------------
+// OLED Display Update Function
+// -------------------------
+void updateOLED() {
+  display.clearDisplay();
+  display.setTextSize(1);
+  display.setTextColor(SSD1306_WHITE);
+  display.setCursor(0, 0);
+  
+  bool autoMode = (digitalRead(MODE_SWITCH) == HIGH);
+  display.print("Mode: ");
+  display.println(autoMode ? "Automatic" : "Manual");
+  
+  display.print("Motor1: ");
+  display.println(motor1Status ? "ON" : "OFF");
+  display.print("Motor2: ");
+  display.println(motor2Status ? "ON" : "OFF");
+  
+  display.print("Water Level: ");
+  display.print(waterDistance);
+  display.println(" cm");
+  
+  display.print("Water Flow: ");
+  display.print(waterFlow);
+  display.println(" mL");
+  
+  display.print("Fire: ");
+  display.println(smokeSensorValue > smokeThreshold ? "Fire Detected" : "Normal");
+  
+  if ((enablePIR && (pirStatus == HIGH)) ||
+      (enableSound && (soundStatus == HIGH)) ||
+      (enableReed && (reedStatus == LOW))) {
+    display.println("Intruder Detected");
+  } 
+  else {
+    display.println("Intruder: Normal");
+  }
+  
+  display.display();
+}
+
+// -------------------------
+// Serial Monitor Update Function
+// -------------------------
+void updateSerialMonitor() {
+  unsigned long currentMillis = millis();
+  if (currentMillis - lastSerialPrint >= serialPrintInterval) {
+    lastSerialPrint = currentMillis;
+    
+    bool autoMode = (digitalRead(MODE_SWITCH) == HIGH);
+    Serial.println("----------------------------------------");
+    Serial.print("Mode: ");
+    Serial.println(autoMode ? "Automatic" : "Manual");
+    Serial.print("Motor1 Status: ");
+    Serial.println(motor1Status ? "ON" : "OFF");
+    Serial.print("Motor2 Status: ");
+    Serial.println(motor2Status ? "ON" : "OFF");
+    Serial.print("Water Level: ");
+    Serial.print(waterDistance);
+    Serial.println(" cm");
+    Serial.print("Water Sensor Value: ");
+    Serial.println(waterSensorValue);
+    Serial.print("Water Transferred: ");
+    Serial.print(waterFlow);
+    Serial.println(" mL");
+    Serial.print("Fire Status: ");
+    Serial.println(smokeSensorValue > smokeThreshold ? "Fire Detected" : "Normal");
+    Serial.print("Smoke Value: ");
+    Serial.println(smokeSensorValue);
+    Serial.print("Sound Value: ");
+    Serial.println(digitalRead(SOUND_SENSOR));
+    Serial.print("PIR Status: ");
+    Serial.println(pirStatus == HIGH ? "Motion Detected" : "Normal");
+    Serial.print("Reed Status: ");
+    Serial.println(reedStatus == LOW ? "Active" : "Normal");
+    
+    Serial.print("Intruder Status: ");
+    if ((enablePIR && (pirStatus == HIGH)) ||
+        (enableSound && (soundStatus == HIGH)) ||
+        (enableReed && (reedStatus == LOW))) {
+      Serial.println("Intruder Detected");
+    } 
+    else {
+      Serial.println("Normal");
+    }
+  }
+}
+
+// -------------------------
+// Update Blynk Dashboard & Log Events
+// -------------------------
+void updateBlynk() {
+  Blynk.virtualWrite(V0, waterDistance);
+  Blynk.virtualWrite(V1, waterFlow);
+  Blynk.virtualWrite(V2, fireDetected);
+  Blynk.virtualWrite(V3, intruderDetected);
+  
+  static bool lastFireState = false;
+  if (fireDetected != lastFireState) {
+    Blynk.logEvent("fire_alert", fireDetected ? "Fire Detected!" : "Fire Status Normal");
+    lastFireState = fireDetected;
+  }
+  
+  static bool lastIntruderState = false;
+  if (intruderDetected != lastIntruderState) {
+    Blynk.logEvent("intruder_alert", intruderDetected ? "Intruder Detected!" : "Area Secure");
+    lastIntruderState = intruderDetected;
+  }
+}
+
+// -------------------------
+// ESP‐NOW Button Check & Send Function
+// -------------------------
+void updateEspNowButton() {
+  int currentButtonState = digitalRead(ESPNOW_BUTTON_PIN);
+  if (currentButtonState != lastEspNowButtonState) {
+    delay(50); // Debounce delay
+
+    Message msg;
+    if (currentButtonState == LOW) {
+      // Button pressed: send '1'
+      msg.command = '1';
+      esp_err_t result = esp_now_send(slaveMac, (uint8_t *)&msg, sizeof(msg));
+      if (result == ESP_OK) {
+        Serial.println("Command sent to Slave devices");
+      } else {
+        Serial.println("Error sending command to slave devices");
+      }
+    } else { // currentButtonState is HIGH (button released)
+      // Button released: send '0'
+      msg.command = '0';
+      esp_err_t result = esp_now_send(slaveMac, (uint8_t *)&msg, sizeof(msg));
+      if (result == ESP_OK) {
+        Serial.println("Stopped sending command");
+      } else {
+        Serial.println("Error sending command to slave devices");
+      }
+    }
+    lastEspNowButtonState = currentButtonState;
+  }
+}
